@@ -6,6 +6,7 @@ import ParticleBackground from './ParticleBackground'
 import axios from 'axios'
 
 const ANALYZE_ENDPOINT = import.meta.env.VITE_ANALYZE_ENDPOINT || '/analyze'
+const ANALYZE_STREAM_ENDPOINT = import.meta.env.VITE_ANALYZE_STREAM_ENDPOINT || `${ANALYZE_ENDPOINT}/stream`
 
 const SAMPLE_REPOS = [
   'https://github.com/facebook/react',
@@ -38,49 +39,119 @@ export default function HomePage({ onAnalysisComplete }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [placeholder, setPlaceholder] = useState(0)
+  const [steps, setSteps] = useState([])
+  const [degraded, setDegraded] = useState(false)
   const navigate = useNavigate()
   const inputRef = useRef(null)
+  const streamRef = useRef(null)
 
   useEffect(() => {
     const id = setInterval(() => setPlaceholder((p) => (p + 1) % SAMPLE_REPOS.length), 3000)
     return () => clearInterval(id)
   }, [])
 
-  const handleAnalyze = async (e) => {
+  useEffect(() => () => streamRef.current?.close(), [])
+
+  const finish = (data, url) => {
+    if (onAnalysisComplete) onAnalysisComplete(data, url)
+    navigate('/dashboard', { state: { data, repoUrl: url } })
+  }
+
+  const describeAxiosError = (err) => {
+    const backendMessage = err?.response?.data?.detail
+    if (err?.code === 'ECONNABORTED') return 'Analysis timed out after 120 seconds. Please try again.'
+    if (err?.code === 'ERR_NETWORK' || !err?.response) {
+      return 'Backend API is not reachable. Run `npm run dev` from project root and try again.'
+    }
+    return backendMessage || 'Analysis failed. Please try again.'
+  }
+
+  // Fallback for environments where the SSE stream cannot be opened: one blocking
+  // POST, and the loading screen says so instead of faking step-by-step progress.
+  const runBlockingAnalyze = async (url) => {
+    setDegraded(true)
+    try {
+      const res = await axios.post(ANALYZE_ENDPOINT, { repo_url: url }, { timeout: 120000 })
+      finish(res.data, url)
+    } catch (err) {
+      setError(describeAxiosError(err))
+      setLoading(false)
+      setDegraded(false)
+    }
+  }
+
+  const handleAnalyze = (e) => {
     e.preventDefault()
     if (!repoUrl.trim()) { setError('Please enter a GitHub repository URL'); return }
     if (!repoUrl.includes('github.com')) { setError('Please enter a valid GitHub URL'); return }
+
+    const url = repoUrl.trim()
     setError('')
+    setSteps([])
+    setDegraded(false)
     setLoading(true)
 
-    try {
-      const normalizedRepoUrl = repoUrl.trim()
-      const res = await axios.post(
-        ANALYZE_ENDPOINT,
-        { repo_url: normalizedRepoUrl },
-        { timeout: 120000 },
-      )
-      const data = res.data
-      if (onAnalysisComplete) {
-        onAnalysisComplete(data, normalizedRepoUrl)
+    if (typeof window === 'undefined' || typeof window.EventSource === 'undefined') {
+      runBlockingAnalyze(url)
+      return
+    }
+
+    const source = new EventSource(`${ANALYZE_STREAM_ENDPOINT}?repo_url=${encodeURIComponent(url)}`)
+    streamRef.current = source
+    let receivedAnyEvent = false
+
+    source.onmessage = (event) => {
+      let payload
+      try {
+        payload = JSON.parse(event.data)
+      } catch {
+        return
       }
-      navigate('/dashboard', { state: { data, repoUrl: normalizedRepoUrl } })
-    } catch (err) {
-      const backendMessage = err?.response?.data?.detail
-      const isNetworkError = err?.code === 'ERR_NETWORK' || !err?.response
-      const isTimeout = err?.code === 'ECONNABORTED'
-      if (isTimeout) {
-        setError('Analysis timed out after 120 seconds. Please try again.')
-      } else if (isNetworkError) {
-        setError('Backend API is not reachable. Run `npm run dev` from project root and try again.')
-      } else {
-        setError(backendMessage || 'Analysis failed. Please try again.')
+      receivedAnyEvent = true
+
+      if (payload.type === 'plan') {
+        setSteps(payload.steps.map((step) => ({ ...step, status: 'pending' })))
+        return
       }
+
+      if (payload.type === 'step') {
+        setSteps((prev) => prev.map((step) => (
+          step.id === payload.id
+            ? { ...step, status: payload.status, detail: payload.detail || step.detail }
+            : step
+        )))
+        return
+      }
+
+      if (payload.type === 'result') {
+        source.close()
+        streamRef.current = null
+        finish(payload.payload, url)
+        return
+      }
+
+      if (payload.type === 'error') {
+        source.close()
+        streamRef.current = null
+        setError(payload.detail || 'Analysis failed. Please try again.')
+        setLoading(false)
+      }
+    }
+
+    source.onerror = () => {
+      source.close()
+      streamRef.current = null
+      // Stream never produced anything (proxy or platform buffering): retry blocking.
+      if (!receivedAnyEvent) {
+        runBlockingAnalyze(url)
+        return
+      }
+      setError('Connection to the analyzer was lost mid-scan. Please try again.')
       setLoading(false)
     }
   }
 
-  if (loading) return <LoadingAnimation repoUrl={repoUrl} />
+  if (loading) return <LoadingAnimation repoUrl={repoUrl} steps={steps} degraded={degraded} />
 
   return (
     <div className="relative min-h-screen flex flex-col items-center justify-center overflow-hidden grid-bg cinematic-shell">
@@ -207,158 +278,4 @@ export default function HomePage({ onAnalysisComplete }) {
       </motion.div>
     </div>
   )
-}
-
-// ── Mock data for demo when backend is unavailable ──────────────────────────
-function generateMockData(repoUrl) {
-  const repoName = repoUrl.split('/').slice(-2).join('/')
-  return {
-    repo_url: repoUrl,
-    repo_name: repoName,
-    health_score: 74,
-    analysis_timestamp: new Date().toISOString(),
-    security: {
-      score: 68,
-      issues: [
-        {
-          severity: 'HIGH',
-          title: 'Hardcoded API key detected',
-          file: 'src/config.js',
-          line: 42,
-          owasp: 'OWASP A02',
-          suggested_fix: 'Move to environment variable using process.env.API_KEY',
-        },
-        {
-          severity: 'MEDIUM',
-          title: 'Insecure dependency: lodash < 4.17.21',
-          file: 'package.json',
-          line: null,
-          owasp: 'OWASP A06',
-          suggested_fix: 'Upgrade lodash to >= 4.17.21 and lock with npm audit policy.',
-        },
-        {
-          severity: 'LOW',
-          title: 'Missing input validation in user endpoint',
-          file: 'routes/user.js',
-          line: 78,
-          owasp: 'OWASP A03',
-          suggested_fix: 'Add schema validation (zod/joi) before processing request body.',
-        },
-      ],
-    },
-    code_smells: {
-      score: 72,
-      issues: [
-        {
-          type: 'Long Method',
-          description: 'processData() has 312 lines',
-          file: 'utils/processor.js',
-          solid_tag: 'SRP',
-          suggested_fix: 'Extract transformation and validation into dedicated helper modules.',
-        },
-        {
-          type: 'Duplicate Code',
-          description: '3 near-duplicate blocks detected',
-          file: 'multiple files',
-          solid_tag: 'DRY/OCP',
-          suggested_fix: 'Create shared utility functions and replace duplicated branches.',
-        },
-        {
-          type: 'God Class',
-          description: 'AppManager handles 22 responsibilities',
-          file: 'core/AppManager.js',
-          solid_tag: 'SRP/ISP',
-          suggested_fix: 'Split AppManager into service-specific classes with narrower interfaces.',
-        },
-      ],
-      bugs_detected: [
-        {
-          type: 'Unhandled Promise Rejection',
-          file: 'src/services/syncService.js',
-          line: 124,
-          description: 'Promise chain lacks catch handler on syncJob execution path.',
-          suggested_fix: 'Add try/catch with await or append .catch() and centralized error logging.',
-        },
-        {
-          type: 'Null Dereference Risk',
-          file: 'src/controllers/userController.js',
-          line: 89,
-          description: 'profile.email is accessed before checking profile existence.',
-          suggested_fix: 'Guard with optional chaining and early return when profile is null.',
-        },
-        {
-          type: 'Off-by-one Error',
-          file: 'src/utils/paginator.js',
-          line: 57,
-          description: 'Loop boundary skips last item when page size equals collection length.',
-          suggested_fix: 'Use i < items.length and adjust end index calculation.',
-        },
-      ],
-    },
-    documentation: {
-      score: 81,
-      issues: [
-        { type: 'Missing README sections', description: 'No Installation or Contributing section' },
-        { type: 'Undocumented exports', description: '14 public functions without JSDoc' },
-      ],
-    },
-    dependencies: {
-      score: 65,
-      risks: [
-        { package: 'express', current: '4.17.1', latest: '4.18.3', risk: 'MEDIUM' },
-        { package: 'axios', current: '0.21.0', latest: '1.4.0', risk: 'HIGH' },
-        { package: 'moment', current: '2.29.1', latest: '2.29.4', risk: 'LOW', note: 'Consider dayjs' },
-      ],
-    },
-    developer_reputation: {
-      score: 88,
-      contributors: [
-        { login: 'alice-dev', commits: 342, additions: 18450, deletions: 7230, avatar: null },
-        { login: 'bob-codes', commits: 198, additions: 9821, deletions: 4102, avatar: null },
-        { login: 'charlie-x', commits: 76, additions: 3201, deletions: 1540, avatar: null },
-      ],
-      metrics: {
-        commit_frequency: 'High',
-        avg_pr_review_time: '18h',
-        test_coverage: '64%',
-        bus_factor: 2,
-      },
-      pr_analysis: {
-        total_open_prs: 11,
-        avg_pr_size: '342 LOC',
-        avg_review_turnaround: '16h',
-        approval_rate: '82%',
-      },
-    },
-    compliance: {
-      checks: [
-        { label: 'Commit message convention', passed: true },
-        { label: 'Branch naming policy', passed: false },
-        { label: 'PR description completeness', passed: true },
-        { label: 'ESLint/linting rules', passed: true },
-        { label: 'License file present', passed: false },
-      ],
-    },
-    review_time_saved: '5.2 hrs',
-    learning_insights: [
-      'This repo shares vulnerability patterns with 3 previously scanned repos.',
-      'Dependency risk profile is above average for Node.js projects.',
-      'Most critical issues cluster in auth and config management modules.',
-    ],
-    category_scores: [
-      { category: 'Security', score: 68 },
-      { category: 'Code Quality', score: 72 },
-      { category: 'Documentation', score: 81 },
-      { category: 'Dependencies', score: 65 },
-      { category: 'Dev Reputation', score: 88 },
-    ],
-    commit_activity: [
-      { month: 'Oct', commits: 24 },
-      { month: 'Nov', commits: 38 },
-      { month: 'Dec', commits: 15 },
-      { month: 'Jan', commits: 42 },
-      { month: 'Feb', commits: 56 },
-      { month: 'Mar', commits: 31 },
-    ],
-  }
 }

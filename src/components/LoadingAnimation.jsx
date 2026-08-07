@@ -1,16 +1,20 @@
-import { useEffect, useState } from 'react'
-import { motion, AnimatePresence } from 'framer-motion'
+import { motion } from 'framer-motion'
 
-const AGENT_STEPS = [
-  { id: 1, agent: 'Orchestrator', task: 'Initializing multi-agent pipeline…', icon: '🧠', duration: 1200 },
-  { id: 2, agent: 'Cloner Agent', task: 'Cloning repository & scanning file tree…', icon: '📂', duration: 1800 },
-  { id: 3, agent: 'Security Agent', task: 'Running SAST checks & CVE lookups…', icon: '🔒', duration: 2200 },
-  { id: 4, agent: 'Code Quality Agent', task: 'Detecting code smells & complexity metrics…', icon: '🧹', duration: 1900 },
-  { id: 5, agent: 'Documentation Agent', task: 'Evaluating README & inline docs…', icon: '📚', duration: 1400 },
-  { id: 6, agent: 'Dependency Agent', task: 'Auditing packages for outdated & vulnerable versions…', icon: '📦', duration: 1600 },
-  { id: 7, agent: 'Reputation Agent', task: 'Analyzing contributor history & commit patterns…', icon: '👤', duration: 1500 },
-  { id: 8, agent: 'Scoring Agent', task: 'Computing composite health score…', icon: '📊', duration: 1000 },
-  { id: 9, agent: 'Report Agent', task: 'Generating insights & recommendations…', icon: '✨', duration: 800 },
+// Icons only — every label, task line and status comes from the backend stream.
+const STEP_ICONS = {
+  fetch: '📂',
+  security: '🔒',
+  code_review: '🔍',
+  code_quality: '🧹',
+  documentation: '📚',
+  learning: '🧠',
+  dependencies: '📦',
+  reputation: '👤',
+  scoring: '📊',
+}
+
+const PENDING_STEPS = [
+  { id: 'connect', label: 'Connecting to analyzer', task: 'Opening progress stream…', status: 'running' },
 ]
 
 function MatrixRain() {
@@ -36,37 +40,11 @@ function MatrixRain() {
   )
 }
 
-export default function LoadingAnimation({ repoUrl }) {
-  const [currentStep, setCurrentStep] = useState(0)
-  const [completedSteps, setCompletedSteps] = useState([])
-  const [progress, setProgress] = useState(0)
-
-  useEffect(() => {
-    let stepIndex = 0
-    const totalDuration = AGENT_STEPS.reduce((s, a) => s + a.duration, 0)
-    let elapsed = 0
-    let timeoutId = null
-
-    const advance = () => {
-      if (stepIndex >= AGENT_STEPS.length) return
-      setCurrentStep(stepIndex)
-      const currentStepObj = AGENT_STEPS[stepIndex]
-      const currentIdx = stepIndex
-
-      timeoutId = setTimeout(() => {
-        setCompletedSteps((prev) => [...prev, currentIdx])
-        elapsed += currentStepObj.duration
-        setProgress(Math.min(100, Math.round((elapsed / totalDuration) * 100)))
-        stepIndex++
-        advance()
-      }, currentStepObj.duration)
-    }
-
-    advance()
-    return () => {
-      if (timeoutId) clearTimeout(timeoutId)
-    }
-  }, [])
+export default function LoadingAnimation({ repoUrl, steps, degraded = false }) {
+  const activeSteps = steps && steps.length ? steps : PENDING_STEPS
+  const settled = activeSteps.filter((s) => s.status === 'complete' || s.status === 'failed').length
+  const progress = Math.round((settled / activeSteps.length) * 100)
+  const failedCount = activeSteps.filter((s) => s.status === 'failed').length
 
   return (
     <div className="relative min-h-screen flex items-center justify-center overflow-hidden" style={{ background: '#0a0e1a' }}>
@@ -110,36 +88,60 @@ export default function LoadingAnimation({ repoUrl }) {
             transition={{ duration: 0.5 }}
           />
         </div>
-        <div className="text-indigo-400 font-mono text-sm mb-8">{progress}% complete</div>
+        <div className="text-indigo-400 font-mono text-sm mb-2">
+          {settled}/{activeSteps.length} steps complete · {progress}%
+        </div>
+        {degraded && (
+          <div className="text-amber-400/80 font-mono text-xs mb-6 text-center">
+            Progress stream unavailable — waiting on a single blocking request
+          </div>
+        )}
+        {!degraded && failedCount > 0 && (
+          <div className="text-amber-400/80 font-mono text-xs mb-6 text-center">
+            {failedCount} agent{failedCount > 1 ? 's' : ''} failed — heuristic fallback in use
+          </div>
+        )}
+        {!degraded && failedCount === 0 && <div className="mb-6" />}
 
-        {/* Agent steps list */}
+        {/* Agent steps list — driven by real backend events */}
         <div className="w-full space-y-2">
-          {AGENT_STEPS.map((step, idx) => {
-            const isDone = completedSteps.includes(idx)
-            const isActive = currentStep === idx && !isDone
+          {activeSteps.map((step, idx) => {
+            const isDone = step.status === 'complete'
+            const isFailed = step.status === 'failed'
+            const isActive = step.status === 'running'
             return (
               <motion.div key={step.id}
                 initial={{ opacity: 0, x: -20 }}
-                animate={{ opacity: idx <= currentStep ? 1 : 0.3, x: 0 }}
+                animate={{ opacity: step.status === 'pending' ? 0.35 : 1, x: 0 }}
                 transition={{ delay: idx * 0.05 }}
                 className="flex items-center gap-3 px-4 py-3 rounded-xl"
                 style={{
                   background: isActive
                     ? 'rgba(99,102,241,0.12)'
+                    : isFailed
+                    ? 'rgba(248,81,73,0.08)'
                     : isDone
                     ? 'rgba(16,185,129,0.06)'
                     : 'rgba(255,255,255,0.02)',
-                  border: `1px solid ${isActive ? 'rgba(99,102,241,0.35)' : isDone ? 'rgba(16,185,129,0.2)' : 'rgba(255,255,255,0.05)'}`,
+                  border: `1px solid ${isActive ? 'rgba(99,102,241,0.35)' : isFailed ? 'rgba(248,81,73,0.3)' : isDone ? 'rgba(16,185,129,0.2)' : 'rgba(255,255,255,0.05)'}`,
                   transition: 'all 0.3s ease',
                 }}>
 
                 {/* Status icon */}
                 <div className="w-7 h-7 rounded-full flex items-center justify-center shrink-0"
                   style={{
-                    background: isDone ? 'rgba(16,185,129,0.2)' : isActive ? 'rgba(99,102,241,0.3)' : 'rgba(255,255,255,0.05)',
+                    background: isDone
+                      ? 'rgba(16,185,129,0.2)'
+                      : isFailed
+                      ? 'rgba(248,81,73,0.2)'
+                      : isActive
+                      ? 'rgba(99,102,241,0.3)'
+                      : 'rgba(255,255,255,0.05)',
                   }}>
                   {isDone
                     ? <span className="text-emerald-400 text-sm">✓</span>
+                    : isFailed
+                    ? <span className="text-red-400 text-sm">!</span>
                     : isActive
                     ? <span className="text-lg" style={{ animation: 'spin-slow 1s linear infinite', display: 'inline-block' }}>⚙</span>
                     : <span className="text-slate-600 text-xs">○</span>
@@ -149,13 +151,13 @@ export default function LoadingAnimation({ repoUrl }) {
                 {/* Agent label */}
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm">{step.icon}</span>
-                    <span className={`text-xs font-semibold uppercase tracking-wider ${isDone ? 'text-emerald-400' : isActive ? 'text-indigo-300' : 'text-slate-600'}`}>
-                      {step.agent}
+                    <span className="text-sm">{STEP_ICONS[step.id] || '•'}</span>
+                    <span className={`text-xs font-semibold uppercase tracking-wider ${isDone ? 'text-emerald-400' : isFailed ? 'text-red-400' : isActive ? 'text-indigo-300' : 'text-slate-600'}`}>
+                      {step.label}
                     </span>
                   </div>
-                  <p className={`text-xs truncate ${isDone ? 'text-slate-500' : isActive ? 'text-slate-300' : 'text-slate-700'}`}>
-                    {step.task}
+                  <p className={`text-xs truncate ${isFailed ? 'text-red-300/80' : isDone ? 'text-slate-500' : isActive ? 'text-slate-300' : 'text-slate-700'}`}>
+                    {step.detail || step.task}
                   </p>
                 </div>
 

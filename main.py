@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, timezone
 from typing import Any
@@ -12,8 +13,9 @@ from urllib.parse import quote
 
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from groq import Groq
 from pydantic import BaseModel, Field
 
@@ -62,7 +64,7 @@ TEXT_EXTENSIONS = {
     ".ini", ".cfg", ".json", ".xml", ".md", ".txt", ".env",
 }
 
-AGENT_TIMEOUT_SECONDS = 20
+AGENT_TIMEOUT_SECONDS = 35
 
 
 class AnalyzeRequest(BaseModel):
@@ -687,6 +689,15 @@ def _recreate_fix_branch(owner: str, repo: str, token: str, base_branch: str = "
             detail = payload.get("message") or str(payload)
         except ValueError:
             detail = create_branch_resp.text[:300]
+        if create_branch_resp.status_code == 403:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Token cannot write to {owner}/{repo} ({detail}). A fine-grained token needs "
+                    "'Contents: Read and write' and 'Pull requests: Read and write', with this "
+                    "repository included in its repository access. A classic token needs the 'repo' scope."
+                ),
+            )
         raise HTTPException(
             status_code=502,
             detail=(
@@ -866,23 +877,47 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/analyze")
-def analyze_repository(payload: AnalyzeRequest) -> dict[str, Any]:
-    owner, repo = _parse_repo_url(payload.repo_url)
-    repo_content, analyzed_files, branch = _fetch_repo_text(owner, repo)
+ORDERED_AGENTS = [
+    ("security", SecurityAgent, "deep_scan", "Security Agent", "Scanning source for vulnerabilities"),
+    ("code_review", CodeReviewAgent, "review", "Code Review Agent", "Reviewing SOLID/DRY violations"),
+    ("code_quality", CodeQualityAgent, "analyze", "Code Quality Agent", "Detecting bug and reliability risks"),
+    ("documentation", DocsAgent, "check", "Documentation Agent", "Measuring documentation coverage"),
+    ("learning", LearningAgent, "learn", "Learning Agent", "Extracting recurring code patterns"),
+]
 
-    ordered_agents = [
-        ("security", SecurityAgent, "deep_scan"),
-        ("code_review", CodeReviewAgent, "review"),
-        ("code_quality", CodeQualityAgent, "analyze"),
-        ("documentation", DocsAgent, "check"),
-        ("learning", LearningAgent, "learn"),
+PIPELINE_STEPS = (
+    [{"id": "fetch", "label": "Repository Fetch", "task": "Reading file tree via GitHub API"}]
+    + [{"id": key, "label": label, "task": task} for key, _, _, label, task in ORDERED_AGENTS]
+    + [
+        {"id": "dependencies", "label": "Dependency Audit", "task": "Auditing manifest snippets"},
+        {"id": "reputation", "label": "Contributor Lookup", "task": "Reading contributor history from GitHub"},
+        {"id": "scoring", "label": "Score Aggregation", "task": "Computing composite health score"},
     ]
+)
+
+
+def _analysis_events(repo_url: str) -> Iterator[dict[str, Any]]:
+    """Run the full analysis, yielding a progress event before and after every real step."""
+    yield {"type": "plan", "steps": PIPELINE_STEPS}
+
+    owner, repo = _parse_repo_url(repo_url)
+
+    yield {"type": "step", "id": "fetch", "status": "running", "detail": f"Fetching {owner}/{repo}"}
+    repo_content, analyzed_files, branch = _fetch_repo_text(owner, repo)
+    yield {
+        "type": "step",
+        "id": "fetch",
+        "status": "complete",
+        "detail": f"{len(analyzed_files)} files selected ({len(repo_content)} chars)",
+        "files": analyzed_files,
+    }
 
     agent_results: dict[str, dict[str, Any]] = {}
     agent_status: dict[str, str] = {}
 
-    for key, agent_cls, method_name in ordered_agents:
+    for key, agent_cls, method_name, label, task in ORDERED_AGENTS:
+        yield {"type": "step", "id": key, "status": "running", "detail": task}
+        started = time.monotonic()
         try:
             time.sleep(2)
             agent = agent_cls()
@@ -896,6 +931,19 @@ def analyze_repository(payload: AnalyzeRequest) -> dict[str, Any]:
             agent_results[key] = {"error": str(exc)}
             agent_status[key] = "failed"
 
+        elapsed = round(time.monotonic() - started, 1)
+        failure = agent_results[key].get("error") if isinstance(agent_results[key], dict) else None
+        yield {
+            "type": "step",
+            "id": key,
+            "status": agent_status[key],
+            "detail": (
+                f"{label} failed ({failure}) — heuristic fallback used"
+                if failure
+                else f"{label} completed in {elapsed}s"
+            ),
+        }
+
     security_result = agent_results.get("security", {})
     code_review_result = agent_results.get("code_review", {})
     code_quality_result = agent_results.get("code_quality", {})
@@ -907,14 +955,6 @@ def analyze_repository(payload: AnalyzeRequest) -> dict[str, Any]:
         else:
             docs_result["score"] = 50
     learning_result = agent_results.get("learning", {})
-
-    print("=== DEBUG ===")
-    print("SECURITY:", agent_results.get("security", {}))
-    print("REVIEW:", agent_results.get("code_review", {}))
-    print("QUALITY:", agent_results.get("code_quality", {}))
-    print("DOCS:", agent_results.get("documentation", {}))
-    print("LEARNING:", agent_results.get("learning", {}))
-    print("=== END DEBUG ===")
 
     security_score = _clamp_score(security_result.get("security_score") or security_result.get("score") or 0)
     review_score = _clamp_score(code_review_result.get("score"))
@@ -955,8 +995,9 @@ def analyze_repository(payload: AnalyzeRequest) -> dict[str, Any]:
     if quality_score == 0:
         quality_score = max(35, _clamp_score(review_score))
 
-    available_scores = [s for s in [security_score, review_score, quality_score, docs_score, learning_score] if s > 0]
-    health_score = round(sum(available_scores) / len(available_scores)) if available_scores else 0
+    fallback_categories = [
+        name for name, status in agent_status.items() if status == "failed"
+    ]
 
     vulnerabilities = security_result.get("vulnerabilities", [])
     normalized_security_issues = _normalize_security_issues(vulnerabilities if isinstance(vulnerabilities, list) else [])
@@ -972,11 +1013,41 @@ def analyze_repository(payload: AnalyzeRequest) -> dict[str, Any]:
     if not isinstance(docs_issues, list):
         docs_issues = []
 
+    yield {"type": "step", "id": "dependencies", "status": "running", "detail": "Auditing manifest snippets"}
     deps_analysis = _fetch_dependencies_analysis(owner, repo, repo_content)
-    reputation_analysis = _fetch_reputation_analysis(owner, repo)
+    yield {
+        "type": "step",
+        "id": "dependencies",
+        "status": "complete",
+        "detail": f"{len(deps_analysis.get('risks') or [])} dependency risks flagged",
+    }
 
-    return {
-        "repo_url": payload.repo_url,
+    yield {"type": "step", "id": "reputation", "status": "running", "detail": "Reading contributor history"}
+    reputation_analysis = _fetch_reputation_analysis(owner, repo)
+    yield {
+        "type": "step",
+        "id": "reputation",
+        "status": "complete",
+        "detail": f"{len(reputation_analysis.get('contributors') or [])} contributors resolved",
+    }
+
+    yield {"type": "step", "id": "scoring", "status": "running", "detail": "Computing composite health score"}
+    available_scores = [s for s in [security_score, review_score, quality_score, docs_score, learning_score] if s > 0]
+    health_score = round(sum(available_scores) / len(available_scores)) if available_scores else 0
+    yield {
+        "type": "step",
+        "id": "scoring",
+        "status": "complete",
+        "detail": (
+            f"Health score {health_score} — {len(fallback_categories)} of {len(ORDERED_AGENTS)} "
+            "categories from heuristic fallback"
+            if fallback_categories
+            else f"Health score {health_score} — all agents returned model output"
+        ),
+    }
+
+    yield {"type": "result", "payload": {
+        "repo_url": repo_url,
         "repo_name": f"{owner}/{repo}",
         "branch": branch,
         "analysis_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -1003,9 +1074,47 @@ def analyze_repository(payload: AnalyzeRequest) -> dict[str, Any]:
         "dependencies": deps_analysis,
         "developer_reputation": reputation_analysis,
         "agent_execution_status": agent_status,
-        "agent_order": [name for name, _, _ in ordered_agents],
+        "agent_order": [name for name, _, _, _, _ in ORDERED_AGENTS],
         "agent_results": agent_results,
-    }
+        "fallback_categories": fallback_categories,
+    }}
+
+
+@app.post("/analyze")
+def analyze_repository(payload: AnalyzeRequest) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for event in _analysis_events(payload.repo_url):
+        if event.get("type") == "result":
+            result = event["payload"]
+    if not result:
+        raise HTTPException(status_code=502, detail="Analysis pipeline produced no result.")
+    return result
+
+
+@app.get("/analyze/stream")
+def analyze_repository_stream(repo_url: str = Query(min_length=1)) -> StreamingResponse:
+    """Same pipeline as POST /analyze, streamed as server-sent events.
+
+    Every event reflects work that actually happened; the client uses them to
+    drive real progress instead of a timer.
+    """
+
+    def event_source() -> Iterator[str]:
+        try:
+            for event in _analysis_events(repo_url):
+                yield f"data: {json.dumps(event)}\n\n"
+        except HTTPException as exc:
+            payload = {"type": "error", "status": exc.status_code, "detail": str(exc.detail)}
+            yield f"data: {json.dumps(payload)}\n\n"
+        except Exception as exc:  # pragma: no cover - defensive
+            payload = {"type": "error", "status": 500, "detail": str(exc)}
+            yield f"data: {json.dumps(payload)}\n\n"
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.post("/chat")
@@ -1032,6 +1141,19 @@ def generate_fix_pr(payload: GenerateFixPRRequest) -> dict[str, str]:
         raise HTTPException(status_code=400, detail="issues must include at least one issue.")
 
     repo_meta = _github_api_request("GET", f"/repos/{owner}/{repo}", token, ok_statuses=(200,))
+
+    # The fix branch is created on the source repository, so push access is mandatory.
+    # Fail here with an actionable message instead of a raw 403 from the branch call.
+    if not (repo_meta.get("permissions") or {}).get("push"):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"This account has no write access to {owner}/{repo}, so a fix branch cannot be "
+                "created there. Fix PRs only work on repositories you can push to: run this on "
+                "your own repository or a fork you control."
+            ),
+        )
+
     base_branch = str(repo_meta.get("default_branch") or "main")
     branch_name = _recreate_fix_branch(owner, repo, token, base_branch=base_branch)
 

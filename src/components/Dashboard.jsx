@@ -87,10 +87,23 @@ const AGENT_DEFS = [
   },
 ]
 
+// Empty base = same-origin relative paths, which the Vite dev proxy and a
+// single-domain deployment both handle. Set VITE_API_BASE_URL when the API is
+// hosted separately (no trailing slash).
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+
 const STATUS_COLORS = {
   complete: { fg: '#6aaa80', bg: '#1a2e1a', border: '#2a4a2a' },
   running: { fg: '#d29922', bg: 'rgba(210, 153, 34, 0.14)', border: 'rgba(210, 153, 34, 0.35)' },
   waiting: { fg: '#8b949e', bg: 'rgba(139, 148, 158, 0.14)', border: 'rgba(139, 148, 158, 0.35)' },
+  failed: { fg: '#f85149', bg: 'rgba(248, 81, 73, 0.12)', border: 'rgba(248, 81, 73, 0.35)' },
+}
+
+const STATUS_LABELS = {
+  running: 'Running',
+  waiting: 'Waiting',
+  failed: 'Fallback',
+  complete: 'Complete',
 }
 
 function createAgentAvatar(icon, start, end, iconColor) {
@@ -256,9 +269,16 @@ function riskFromScore(score) {
 
 function toAgentStatus(value) {
   const status = `${value || ''}`.toLowerCase()
+  if (status.includes('fail') || status.includes('error') || status.includes('timeout')) return 'failed'
   if (status.includes('run')) return 'running'
   if (status.includes('wait') || status.includes('queue') || status.includes('pending')) return 'waiting'
   return 'complete'
+}
+
+// Dashboard agent ids do not all match the backend's agent_execution_status keys.
+const BACKEND_STATUS_KEYS = {
+  'code-review': 'code_review',
+  quality: 'code_quality',
 }
 
 function normalizeExecutionStatus(doc1 = {}, doc2 = {}) {
@@ -267,7 +287,8 @@ function normalizeExecutionStatus(doc1 = {}, doc2 = {}) {
   const output = {}
 
   AGENT_DEFS.forEach((agent) => {
-    const fromDoc1 = doc1Map[agent.id] || doc1Map[agent.name] || doc1Map[agent.name.toLowerCase()]
+    const backendKey = BACKEND_STATUS_KEYS[agent.id] || agent.id
+    const fromDoc1 = doc1Map[backendKey] || doc1Map[agent.id] || doc1Map[agent.name] || doc1Map[agent.name.toLowerCase()]
     const fromDoc2 = improvements.find((item) => {
       const name = `${item.agent || item.name || ''}`.toLowerCase()
       return name.includes(agent.id) || name.includes(agent.name.toLowerCase().replace(' agent', ''))
@@ -783,7 +804,7 @@ export default function Dashboard({ initialData = null, initialRepoUrl = '' }) {
     setChatLoading(true)
 
     try {
-      const res = await fetch('http://localhost:8000/chat', {
+      const res = await fetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -824,7 +845,7 @@ export default function Dashboard({ initialData = null, initialRepoUrl = '' }) {
     setPrLoading(true)
 
     try {
-      const res = await fetch('http://localhost:8000/generate-fix-pr', {
+      const res = await fetch(`${API_BASE}/generate-fix-pr`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1128,7 +1149,7 @@ export default function Dashboard({ initialData = null, initialRepoUrl = '' }) {
                             borderColor: statusTone.border,
                           }}
                         >
-                          {agent.status === 'running' ? 'Running' : agent.status === 'waiting' ? 'Waiting' : 'Complete'}
+                          {STATUS_LABELS[agent.status] || 'Complete'}
                         </span>
                       </div>
                     )
@@ -1156,7 +1177,7 @@ export default function Dashboard({ initialData = null, initialRepoUrl = '' }) {
                         className="identity-status"
                         style={{ color: statusTone.fg, background: statusTone.bg, borderColor: statusTone.border }}
                       >
-                        ● {agent.status === 'running' ? 'RUNNING' : agent.status === 'waiting' ? 'WAITING' : 'COMPLETE'}
+                        ● {(STATUS_LABELS[agent.status] || 'Complete').toUpperCase()}
                       </span>
                     </div>
 
