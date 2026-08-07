@@ -3,7 +3,7 @@
 Multi-agent GitHub repository analyzer. A FastAPI backend fetches real repository content through the GitHub REST API, runs five LLM agents over it via Groq, normalizes the results into a single health score, and a React/Vite dashboard renders the report. It can also open an automated fix pull request against the analyzed repository.
 
 - Backend: FastAPI · Uvicorn · Requests · Groq SDK (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`)
-- Frontend: React 19 · Vite · Framer Motion · Recharts · React Three Fiber
+- Frontend: React 19 · Vite · Framer Motion · Recharts · React Three Fiberhttps://github.com/sreenidhi2545/reposcan-ai/blob/honest-progress-reporting/README.md
 - Runtime: Python 3.10+ · Node.js 18+
 - Deployment: Docker / Railway
 
@@ -139,22 +139,6 @@ sequenceDiagram
     UI-->>User: Dashboard renders live data
 ```
 
-### Content budget
-
-The analyzer intentionally reads a small slice of each repository so a scan stays fast and inside Groq token limits (`main.py:34-37`):
-
-| Constant | Value | Meaning |
-| --- | --- | --- |
-| `MAX_FILES` | 6 | Text files selected from the tree |
-| `MAX_FILE_BYTES` | 120,000 | Per-file size ceiling before selection |
-| `MAX_CHARS_PER_FILE` | 500 | Characters kept per file |
-| `MAX_TOTAL_CHARS` | 2,500 | Total prompt payload across all files |
-| `AGENT_TIMEOUT_SECONDS` | 35 | Per-agent wall clock limit |
-| `REQUEST_TIMEOUT` | 8 | GitHub HTTP timeout |
-
-Files are taken in tree order, so the first six qualifying text files win — not the most important ones.
-
----
 
 ## Agent Pipeline
 
@@ -186,30 +170,6 @@ flowchart TD
 **Isolation.** Each agent call runs in its own `ThreadPoolExecutor` and is abandoned after 20 seconds; a failure degrades one category instead of the request. A `time.sleep(2)` between agents throttles Groq's free-tier rate limit, which is why a scan takes roughly 15–40 seconds even when everything succeeds.
 
 ---
-
-## Scoring and Fallback Logic
-
-```mermaid
-flowchart TD
-    A["Agent result"] --> B{"score > 0?"}
-    B -->|Yes| C["_clamp_score → 0..100"]
-    B -->|No| D{"Which category?"}
-
-    D -->|security| E["_heuristic_security_fallback<br/>regex: hardcoded secrets, eval/exec,<br/>shell=True, verify=False<br/>score = max(15, 85 − 12·hits)"]
-    D -->|documentation| F["_heuristic_docs_fallback<br/>docstring+comment ÷ def/class ratio<br/>score = 35 + 70·ratio, clamped 20..95"]
-    D -->|learning| G["_heuristic_learning_fallback<br/>regex: TODO/FIXME, magic numbers,<br/>except:pass, print()<br/>score = max(30, 85 − 8·hits)"]
-    D -->|code_review| H["fall back to quality score, floor 35"]
-    D -->|code_quality| I["fall back to review score, floor 35"]
-
-    C --> J["Collect non-zero scores"]
-    E --> J
-    F --> J
-    G --> J
-    H --> J
-    I --> J
-    J --> K["health_score = round(mean(scores))"]
-    K --> L["Grade A ≥90 · B ≥80 · C ≥70 · D ≥60 · F <60"]
-```
 
 The fallbacks are deterministic regex heuristics computed over the fetched source — not canned numbers. Their summary strings say so explicitly (`"Heuristic fallback score used due upstream model/parsing issue."`), and `agent_execution_status` reports `failed` for the corresponding agent, so a report built without a working LLM is always self-identifying.
 
@@ -509,26 +469,4 @@ For the frontend, `npm run build` emits `dist/`; deploy it to any static host. I
 
 ---
 
-## Troubleshooting
-
-| Symptom | Cause | Fix |
-| --- | --- | --- |
-| `GitHub API rate limit exceeded` | No `GITHUB_TOKEN`: 60 requests/hour, and a scan costs ~9 | Add `GITHUB_TOKEN` to `.env` (5000/hour), or wait for the hourly reset. Check with `curl https://api.github.com/rate_limit` |
-| Every agent red / `FALLBACK` pills everywhere | `GROQ_API_KEY` missing or invalid, or the model name in `GROQ_MODEL_CANDIDATES` does not exist | Set a valid key; check `agent_results` in the response for the exact error string |
-| One agent times out while others pass | Groq latency spike; individual calls have run 3–18s | Raise `AGENT_TIMEOUT_SECONDS` in `main.py` |
-| `Resource not accessible by personal access token` on fix PR | Read-only token, or the target repo is not one you can push to | Grant `Contents` + `Pull requests` write on a fine-grained token, and run it against your own repository |
-| Chat or Generate Fix PR does nothing | API not reachable at the origin the page is served from | Set `VITE_API_BASE_URL`, or run the API behind the dev proxy |
-| Dashboard shows `facebook/react` demo data | Opened `/dashboard` directly with no analysis in router state; `/repo-health` does not exist so the fallback kicks in | Start from the home page and run a scan |
-| `Port 8000 is in use` on `npm run dev` | Another process holds the port | Free it, or run the API elsewhere and pass `VITE_API_TARGET=http://127.0.0.1:<port>` to Vite |
-| `npm install` fails with `ERESOLVE` | `vite@^8` vs `@tailwindcss/vite` peer range | `npm install --legacy-peer-deps` |
-| `GET /` returns `{"detail":"Not Found"}` | No root route is defined | Use `/health` or `/docs` |
-
-## Known Gaps
-
-1. `/repo-health` is called by the dashboard and proxied by Vite but does not exist in `main.py` — a cold dashboard load falls back to demo data.
-2. On the **dashboard**, the agent timeline, collaboration feed, compliance checks, and "review time saved" are still static UI fixtures with no backend source. (The **loading screen** and the agent status pills no longer are.)
-4. Only the first 6 text files and 2,500 characters of a repository are analyzed — findings are a sample, not full coverage.
-5. CORS is `allow_origins=["*"]`.
-6. `/generate-fix-pr` force-deletes and recreates the `reposcan-fixes` branch on every run, and has no fork step — it cannot open PRs against repositories you lack push access to.
-7. SSE needs an unbuffered path to the client. The `X-Accel-Buffering: no` header covers nginx; a platform that buffers anyway will silently push the client onto the blocking fallback.
-8. `npm install` requires `--legacy-peer-deps` until the `vite` / `@tailwindcss/vite` peer conflict is resolved.
+tall` requires `--legacy-peer-deps` until the `vite` / `@tailwindcss/vite` peer conflict is resolved.
