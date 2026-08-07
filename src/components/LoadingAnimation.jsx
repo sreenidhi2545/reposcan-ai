@@ -45,25 +45,27 @@ export default function LoadingAnimation({ repoUrl }) {
     let stepIndex = 0
     const totalDuration = AGENT_STEPS.reduce((s, a) => s + a.duration, 0)
     let elapsed = 0
+    let timeoutId = null
 
-    const runStep = () => {
+    const advance = () => {
       if (stepIndex >= AGENT_STEPS.length) return
       setCurrentStep(stepIndex)
-      const step = AGENT_STEPS[stepIndex]
+      const currentStepObj = AGENT_STEPS[stepIndex]
+      const currentIdx = stepIndex
 
-      const timer = setTimeout(() => {
-        setCompletedSteps((prev) => [...prev, stepIndex])
-        elapsed += step.duration
-        setProgress(Math.round((elapsed / totalDuration) * 100))
+      timeoutId = setTimeout(() => {
+        setCompletedSteps((prev) => [...prev, currentIdx])
+        elapsed += currentStepObj.duration
+        setProgress(Math.min(100, Math.round((elapsed / totalDuration) * 100)))
         stepIndex++
-        runStep()
-      }, step.duration)
-
-      return timer
+        advance()
+      }, currentStepObj.duration)
     }
 
-    const t = runStep()
-    return () => clearTimeout(t)
+    advance()
+    return () => {
+      if (timeoutId) clearTimeout(timeoutId)
+    }
   }, [])
 
   return (
